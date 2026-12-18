@@ -1,0 +1,81 @@
+#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/jump_label.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
+extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
+#endif
+
+static char *sanitized_command_line;
+
+static void replace_cmdline_token(char *buf, const char *from, const char *to)
+{
+	size_t from_len = strlen(from);
+	size_t to_len = strlen(to);
+	char *pos;
+
+	if (to_len > from_len)
+		return;
+
+	pos = strstr(buf, from);
+	while (pos) {
+		memcpy(pos, to, to_len);
+		if (to_len < from_len) {
+			memmove(pos + to_len, pos + from_len,
+				strlen(pos + from_len) + 1);
+		}
+		pos = strstr(pos + to_len, from);
+	}
+}
+
+static int cmdline_proc_show(struct seq_file *m, void *v)
+{
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+	if (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+		susfs_spoof_cmdline_or_bootconfig(m);
+		seq_putc(m, '\n');
+		return 0;
+	}
+#endif
+	seq_printf(m, "%s\n", sanitized_command_line ? sanitized_command_line : saved_command_line);
+	return 0;
+}
+
+static int cmdline_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, cmdline_proc_show, NULL);
+}
+
+static const struct file_operations cmdline_proc_fops = {
+	.open		= cmdline_proc_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int __init proc_cmdline_init(void)
+{
+	sanitized_command_line = kstrdup(saved_command_line, GFP_KERNEL);
+	if (sanitized_command_line) {
+		replace_cmdline_token(sanitized_command_line,
+			"androidboot.verifiedbootstate=orange",
+			"androidboot.verifiedbootstate=green");
+		replace_cmdline_token(sanitized_command_line,
+			"androidboot.verifiedbootstate=yellow",
+			"androidboot.verifiedbootstate=green");
+		replace_cmdline_token(sanitized_command_line,
+			"androidboot.warranty_bit=1",
+			"androidboot.warranty_bit=0");
+		replace_cmdline_token(sanitized_command_line,
+			"androidboot.odin_download=1",
+			"androidboot.odin_download=0");
+	}
+	proc_create("cmdline", 0, NULL, &cmdline_proc_fops);
+	return 0;
+}
+fs_initcall(proc_cmdline_init);

@@ -1,0 +1,599 @@
+#include "vpnhide_kmod.h"
+
+/* --- eBPF Map Hijacking / Stats Hiding --- */
+
+enum vh_bpf_map_kind {
+  VH_BPF_MAP_UNKNOWN = 0,
+  VH_BPF_MAP_KEYED_UID,
+  VH_BPF_MAP_IFACE,
+  VH_BPF_MAP_OTHER,
+};
+
+static inline enum vh_bpf_map_kind classify_bpf_map(const char *name) {
+  if (!name || name[0] == '\0')
+    return VH_BPF_MAP_UNKNOWN;
+
+  switch (name[0]) {
+  case 'a':
+    return strncmp(name, "app_uid_stats", 13) == 0 ?
+           VH_BPF_MAP_KEYED_UID : VH_BPF_MAP_UNKNOWN;
+  case 's':
+    return strncmp(name, "stats_map_", 10) == 0 ?
+           VH_BPF_MAP_KEYED_UID : VH_BPF_MAP_UNKNOWN;
+  case 'i':
+    return strncmp(name, "iface_stats", 11) == 0 ?
+           VH_BPF_MAP_IFACE : VH_BPF_MAP_UNKNOWN;
+  case 'u':
+    return strncmp(name, "uid_stats", 9) == 0 ?
+           VH_BPF_MAP_KEYED_UID : VH_BPF_MAP_UNKNOWN;
+  case 't':
+    return strncmp(name, "tether_stats", 12) == 0 ?
+           VH_BPF_MAP_IFACE : VH_BPF_MAP_UNKNOWN;
+  case 'm':
+    if (strncmp(name, "map_netd_stats", 14) == 0)
+      return VH_BPF_MAP_KEYED_UID;
+    if (strncmp(name, "map_netd_app_ui", 15) == 0 ||
+        strncmp(name, "map_netd_uid_st", 15) == 0)
+      return VH_BPF_MAP_OTHER;
+    if (strncmp(name, "map_netd_iface_", 15) == 0)
+      return VH_BPF_MAP_IFACE;
+    return VH_BPF_MAP_UNKNOWN;
+  default:
+    return VH_BPF_MAP_UNKNOWN;
+  }
+}
+
+static bool is_key_vpn_or_target_uid(struct bpf_map *map, void *key,
+                                     enum vh_bpf_map_kind kind) {
+  if (!map || !key)
+    return false;
+
+  if (kind == VH_BPF_MAP_KEYED_UID) {
+    struct vh_stats_key *sk = (struct vh_stats_key *)key;
+
+    vpnhide_dbg("key_check stats_map '%s': uid=%u index=%u\n", map->name,
+                sk->uid, sk->ifaceIndex);
+
+    if (is_active_vpn_ifindex(sk->ifaceIndex) || is_target_uid_val(sk->uid)) {
+      vpnhide_dbg("BPF Match stats_map '%s': uid=%u index=%u -> SPOOFING ZERO STATS\n",
+                  map->name, sk->uid, sk->ifaceIndex);
+      return true;
+    }
+  } else if (kind == VH_BPF_MAP_IFACE) {
+    u32 ifaceIndex = *(u32 *)key;
+
+    vpnhide_dbg("key_check iface/tether '%s': index=%u\n", map->name,
+                ifaceIndex);
+
+    if (is_active_vpn_ifindex(ifaceIndex)) {
+      vpnhide_dbg("BPF Match iface/tether stats '%s': index=%u -> SPOOFING ZERO STATS\n",
+                  map->name, ifaceIndex);
+      return true;
+    }
+  }
+  return false;
+}
+
+struct sys_bpf_data {
+  int cmd;
+  union bpf_attr __user *uattr;
+  unsigned int size;
+  union bpf_attr attr;
+  u32 map_fd;
+};
+
+
+static int sys_bpf_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
+  struct sys_bpf_data *data = (struct sys_bpf_data *)ri->data;
+  int cmd;
+  union bpf_attr __user *uattr;
+  unsigned int size;
+
+  if (!is_hook_active(HOOK_BPF, from_kuid(&init_user_ns, current_uid())) ||
+      is_target_uid()) {
+    data->uattr = NULL;
+    return 1;
+  }
+
+  if (sys_bpf_uses_wrapper) {
+    struct pt_regs *user_regs = (struct pt_regs *)regs->regs[0];
+    if (user_regs && (unsigned long)user_regs >= 0xFFFF000000000000ULL) {
+      cmd = (int)user_regs->regs[0];
+      uattr = (union bpf_attr __user *)user_regs->regs[1];
+      size = (unsigned int)user_regs->regs[2];
+    } else {
+      return 1;
+    }
+  } else {
+    cmd = (int)regs->regs[0];
+    uattr = (union bpf_attr __user *)regs->regs[1];
+    size = (unsigned int)regs->regs[2];
+  }
+
+  data->cmd = cmd;
+  data->uattr = uattr;
+  data->size = size;
+  data->map_fd = 0;
+
+  if (uattr &&
+      (cmd == BPF_MAP_LOOKUP_ELEM || cmd == BPF_MAP_UPDATE_ELEM ||
+       cmd == BPF_MAP_DELETE_ELEM || cmd == BPF_MAP_GET_NEXT_KEY ||
+       cmd == BPF_MAP_LOOKUP_AND_DELETE_ELEM || cmd == BPF_MAP_LOOKUP_BATCH ||
+       cmd == BPF_MAP_LOOKUP_AND_DELETE_BATCH)) {
+    unsigned int copy_sz = min_t(unsigned int, size, sizeof(data->attr));
+    memset(&data->attr, 0, sizeof(data->attr));
+    if (copy_from_user(&data->attr, uattr, copy_sz)) {
+      data->uattr = NULL;
+    } else {
+      if (cmd == BPF_MAP_LOOKUP_BATCH ||
+          cmd == BPF_MAP_LOOKUP_AND_DELETE_BATCH) {
+        data->map_fd = data->attr.batch.map_fd;
+      } else {
+        data->map_fd = data->attr.map_fd;
+      }
+    }
+  }
+  return 0;
+}
+
+static struct bpf_map *bpf_map_from_fd(u32 map_fd, struct fd *out_f) {
+  struct file *file_ptr;
+  unsigned long magic = 0;
+  const char *dname = "unknown";
+
+  *out_f = fdget(map_fd);
+  file_ptr = vh_fd_file(*out_f);
+  if (!file_ptr)
+    goto fail;
+
+  if (file_ptr->f_path.dentry) {
+    dname = file_ptr->f_path.dentry->d_name.name;
+    if (file_ptr->f_path.dentry->d_sb) {
+      magic = file_ptr->f_path.dentry->d_sb->s_magic;
+    }
+  }
+
+  if (file_ptr->private_data) {
+    bool is_bpf_file = false;
+
+    if (magic == BPF_FS_MAGIC) {
+      is_bpf_file = true;
+    } else if ((magic == 0x09041934 || magic == 0x09041957) && dname &&
+               strcmp(dname, "bpf-map") == 0) {
+      is_bpf_file = true;
+    }
+
+    if (is_bpf_file) {
+      struct bpf_map *map = file_ptr->private_data;
+
+      if (map && !IS_ERR(map)) {
+        return map;
+      }
+    }
+  }
+
+fail:
+  fdput(*out_f);
+  return NULL;
+}
+
+static void collect_vpn_traffic_sum(struct bpf_map *map,
+                                    struct vh_stats_value *vpn_sum) {
+  struct vpnhide_active_vpns *vpns;
+  rcu_read_lock();
+  vpns = rcu_dereference(global_active_vpns);
+  if (vpns) {
+    int idx;
+    for (idx = 0; idx < vpns->count; idx++) {
+      u32 vpn_idx = vpns->vpns[idx].ifindex;
+      void *map_val = map->ops->map_lookup_elem(map, &vpn_idx);
+      if (map_val) {
+        struct vh_stats_value *sv = (struct vh_stats_value *)map_val;
+        sv_add(vpn_sum, sv);
+      }
+    }
+  }
+  rcu_read_unlock();
+}
+
+static void bpf_single_cover_update(struct bpf_map *map, void __user *usr_val,
+                                    u32 value_size, void *vbuf,
+                                    struct vh_stats_value *vpn_sum) {
+  struct vh_stats_value *sv;
+
+  if (!sv_rx_bytes(vpn_sum) && !sv_tx_bytes(vpn_sum))
+    return;
+
+  if (copy_from_user(vbuf, usr_val, value_size) != 0)
+    return;
+
+  sv = (struct vh_stats_value *)vbuf;
+  sv_add(sv, vpn_sum);
+
+  if (copy_to_user(usr_val, vbuf, value_size) != 0) {
+    vpnhide_dbg("sys_bpf_ret: single cover update copy_to_user failed\n");
+  } else {
+    vpnhide_dbg("sys_bpf_ret: single cover update for map '%s' success (rx=%llu, tx=%llu)\n",
+                map->name, sv_rx_bytes(vpn_sum), sv_tx_bytes(vpn_sum));
+  }
+}
+
+static void bpf_single_lookup_zero(struct bpf_map *map,
+                                   const union bpf_attr *attr, u32 key_size,
+                                   u32 value_size,
+                                   enum vh_bpf_map_kind kind) {
+  u8 kbuf_stack[64];
+  u8 vbuf_stack[256];
+  void *kbuf = NULL;
+  void *vbuf = NULL;
+  void __user *usr_key;
+  void __user *usr_val;
+  u32 ifaceIndex;
+  u32 cover_idx;
+  struct vh_stats_value vpn_sum;
+
+  if (key_size <= sizeof(kbuf_stack)) {
+    kbuf = kbuf_stack;
+  } else {
+    kbuf = kmalloc(key_size, GFP_KERNEL);
+  }
+
+  if (value_size <= sizeof(vbuf_stack)) {
+    vbuf = vbuf_stack;
+    memset(vbuf, 0, value_size);
+  } else {
+    vbuf = kzalloc(value_size, GFP_KERNEL);
+  }
+
+  if (!kbuf || !vbuf)
+    goto out;
+
+  usr_key = (void __user *)(unsigned long)attr->key;
+  usr_val = (void __user *)(unsigned long)attr->value;
+
+  if (copy_from_user(kbuf, usr_key, key_size) != 0)
+    goto out;
+
+  if (is_key_vpn_or_target_uid(map, kbuf, kind)) {
+    vpnhide_dbg("sys_bpf_ret: single zeroing for map '%s'\n", map->name);
+    if (copy_to_user(usr_val, vbuf, value_size)) {
+      vpnhide_dbg("sys_bpf_ret: single zeroing copy_to_user failed\n");
+    }
+  } else if (kind == VH_BPF_MAP_IFACE) {
+    ifaceIndex = *(u32 *)kbuf;
+    cover_idx = (u32)atomic_read(&global_cover_ifindex);
+    if (cover_idx && ifaceIndex == cover_idx) {
+      memset(&vpn_sum, 0, sizeof(vpn_sum));
+      collect_vpn_traffic_sum(map, &vpn_sum);
+      bpf_single_cover_update(map, usr_val, value_size, vbuf, &vpn_sum);
+    }
+  }
+
+out:
+  if (kbuf && kbuf != kbuf_stack)
+    kfree(kbuf);
+  if (vbuf && vbuf != vbuf_stack)
+    kfree(vbuf);
+}
+
+static void bpf_batch_lookup_zero(struct bpf_map *map,
+                                  const struct sys_bpf_data *data, u32 key_size,
+                                  u32 value_size,
+                                  enum vh_bpf_map_kind kind) {
+  u32 count = 0;
+
+  if (get_user(count, &data->uattr->batch.count) == 0 && count > 0) {
+    void __user *usr_keys = (void __user *)(unsigned long)data->attr.batch.keys;
+    void __user *usr_vals =
+        (void __user *)(unsigned long)data->attr.batch.values;
+
+    if (!usr_keys || !usr_vals || count > 4096 || !key_size || !value_size)
+      return;
+
+    {
+      size_t keys_size = (size_t)count * key_size;
+      u8 keys_stack[64];
+      u8 value_stack[256];
+      void *keys = keys_size <= sizeof(keys_stack) ? keys_stack :
+                   kvmalloc(keys_size, GFP_ATOMIC);
+      void *value = value_size <= sizeof(value_stack) ? value_stack :
+                    kmalloc(value_size, GFP_ATOMIC);
+      struct vh_stats_value vpn_sum = {0};
+      u32 cover_idx = (u32)atomic_read(&global_cover_ifindex);
+      u32 cover_pos = UINT_MAX;
+      u32 i;
+
+      if (!keys || !value)
+        goto out_bulk;
+      if (copy_from_user(keys, usr_keys, keys_size))
+        goto out_bulk;
+
+      for (i = 0; i < count; i++) {
+        void *key = (char *)keys + (size_t)i * key_size;
+        void __user *user_value = (char __user *)usr_vals +
+                                  (size_t)i * value_size;
+
+        if (kind == VH_BPF_MAP_IFACE) {
+          u32 ifindex = *(u32 *)key;
+          if (is_active_vpn_ifindex(ifindex)) {
+            if (!copy_from_user(value, user_value, value_size)) {
+              if (value_size >= sizeof(struct vh_stats_value))
+                sv_add(&vpn_sum, (struct vh_stats_value *)value);
+              memset(value, 0, value_size);
+              if (copy_to_user(user_value, value, value_size))
+                vpnhide_dbg("sys_bpf_ret: batch value copy failed\n");
+            }
+          } else if (cover_idx && ifindex == cover_idx) {
+            cover_pos = i;
+          }
+        } else if (is_key_vpn_or_target_uid(map, key, kind)) {
+          memset(value, 0, value_size);
+          if (copy_to_user(user_value, value, value_size))
+            vpnhide_dbg("sys_bpf_ret: batch zero copy failed\n");
+        }
+      }
+
+      if (cover_pos != UINT_MAX &&
+          (sv_rx_bytes(&vpn_sum) || sv_tx_bytes(&vpn_sum)) &&
+          value_size >= sizeof(struct vh_stats_value)) {
+        void __user *cover_value = (char __user *)usr_vals +
+                                   (size_t)cover_pos * value_size;
+        if (!copy_from_user(value, cover_value, value_size)) {
+          sv_add((struct vh_stats_value *)value, &vpn_sum);
+          if (copy_to_user(cover_value, value, value_size))
+            vpnhide_dbg("sys_bpf_ret: batch cover copy failed\n");
+        }
+      }
+
+out_bulk:
+      if (keys != keys_stack)
+        kvfree(keys);
+      if (value != value_stack)
+        kfree(value);
+    }
+  }
+}
+
+static int sys_bpf_ret(struct kretprobe_instance *ri, struct pt_regs *regs) {
+  struct sys_bpf_data *data = (struct sys_bpf_data *)ri->data;
+  int ret_val = regs_return_value(regs);
+  struct bpf_map *map;
+  struct fd f;
+  enum vh_bpf_map_kind kind;
+
+  if (!data || !data->uattr)
+    return 0;
+
+  if (ret_val < 0 && ret_val != -ENOENT)
+    return 0;
+
+  if (data->cmd != BPF_MAP_LOOKUP_ELEM &&
+      data->cmd != BPF_MAP_LOOKUP_AND_DELETE_ELEM &&
+      data->cmd != BPF_MAP_LOOKUP_BATCH &&
+      data->cmd != BPF_MAP_LOOKUP_AND_DELETE_BATCH) {
+    return 0;
+  }
+
+  map = bpf_map_from_fd(data->map_fd, &f);
+  if (!map)
+    return 0;
+
+  kind = classify_bpf_map(map->name);
+  if (kind != VH_BPF_MAP_UNKNOWN) {
+    u32 key_size = map->key_size;
+    u32 value_size = map->value_size;
+
+    vpnhide_dbg("sys_bpf_ret: matched map '%s', cmd=%d\n", map->name,
+                data->cmd);
+
+    if ((data->cmd == BPF_MAP_LOOKUP_ELEM ||
+         data->cmd == BPF_MAP_LOOKUP_AND_DELETE_ELEM) &&
+        ret_val == 0) {
+      bpf_single_lookup_zero(map, &data->attr, key_size, value_size, kind);
+    }
+    else if (data->cmd == BPF_MAP_LOOKUP_BATCH ||
+             data->cmd == BPF_MAP_LOOKUP_AND_DELETE_BATCH) {
+      bpf_batch_lookup_zero(map, data, key_size, value_size, kind);
+    }
+  }
+
+  fdput(f);
+  return 0;
+}
+
+struct kretprobe sys_bpf_krp = {
+    .entry_handler = sys_bpf_entry,
+    .handler = sys_bpf_ret,
+    .data_size = sizeof(struct sys_bpf_data),
+    .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE,
+    .kp.symbol_name = "__arm64_sys_bpf",
+};
+/* --- UDP IPv4 queue emulator hook --- */
+
+struct udp_sendmsg_data {
+  struct sock *sk;
+  int orig_sndbuf;
+  bool spoofed;
+};
+
+#define BUCKET_CAPACITY 250
+#define TOKEN_REGEN_NS 2000000ULL
+
+struct udp_uid_rate {
+  uid_t uid;
+  u64 last_time_ns;
+  u32 tokens;
+  struct hlist_node node;
+};
+
+static DEFINE_HASHTABLE(udp_rates, 8);
+static DEFINE_SPINLOCK(udp_rates_lock);
+
+bool udp_rate_limit_exceeded(uid_t uid) {
+  u64 now = ktime_get_ns();
+  struct udp_uid_rate *rate;
+  bool limit_exceeded = false;
+  bool found = false;
+  unsigned long flags;
+
+  spin_lock_irqsave(&udp_rates_lock, flags);
+  hash_for_each_possible(udp_rates, rate, node, uid) {
+    if (rate->uid == uid) {
+      if (now > rate->last_time_ns) {
+        u64 elapsed = now - rate->last_time_ns;
+        u64 reg_tokens = (elapsed * 1000ULL) / TOKEN_REGEN_NS;
+        if (reg_tokens > 0) {
+          rate->tokens += (u32)reg_tokens;
+          if (rate->tokens >= BUCKET_CAPACITY * 1000) {
+            rate->tokens = BUCKET_CAPACITY * 1000;
+            rate->last_time_ns = now;
+          } else {
+            rate->last_time_ns +=
+                (reg_tokens * TOKEN_REGEN_NS) / 1000ULL;
+          }
+        }
+      }
+
+      if (rate->tokens >= 1000) {
+        rate->tokens -= 1000;
+        limit_exceeded = false;
+      } else {
+        limit_exceeded = true;
+      }
+	  found = true;
+      break;
+    }
+  }
+  if (found) {
+    spin_unlock_irqrestore(&udp_rates_lock, flags);
+    return limit_exceeded;
+  }
+  rate = kmalloc(sizeof(*rate), GFP_ATOMIC);
+  if (rate) {
+    rate->uid = uid;
+    rate->last_time_ns = now;
+    rate->tokens = (BUCKET_CAPACITY - 1) * 1000;
+    hash_add(udp_rates, &rate->node, uid);
+    limit_exceeded = false;
+  }
+  spin_unlock_irqrestore(&udp_rates_lock, flags);
+  return limit_exceeded;
+}
+
+void vpnhide_udp_rates_prune(const struct vpnhide_policy_snapshot *snapshot) {
+  struct udp_uid_rate *rate;
+  struct hlist_node *tmp;
+  unsigned int bucket;
+  unsigned long flags;
+
+  spin_lock_irqsave(&udp_rates_lock, flags);
+  hash_for_each_safe(udp_rates, bucket, tmp, rate, node) {
+    bool keep = snapshot && vpnhide_uid_matches_mode(
+        snapshot->kmod_uids, snapshot->kmod_count,
+        snapshot->kmod_match_mode, rate->uid);
+    if (!keep) {
+      hash_del(&rate->node);
+      kfree(rate);
+    }
+  }
+  spin_unlock_irqrestore(&udp_rates_lock, flags);
+}
+
+void vpnhide_udp_rates_destroy(void) {
+  vpnhide_udp_rates_prune(NULL);
+}
+
+/*
+ * Only rate-limit sends that actually egress through a currently-hidden
+ * VPN interface. Real physical interfaces produce genuine EAGAIN under
+ * sustained flood (BQL/netif_stop_queue hold sk_wmem_alloc up); loopback
+ * and other local traffic never experiences this, so throttling it
+ * unconditionally is itself a distinguishing artifact, not a faithful
+ * emulation.
+ *
+ * Unconnected sendto() resolves its route inside udp_sendmsg itself,
+ * after this hook already ran — there is no cheap way to learn the
+ * egress device yet, so we fail open (don't throttle) rather than
+ * duplicate the kernel's own route lookup from kretprobe context.
+ */
+bool vpnhide_udp_dst_is_vpn_bound(struct sock *sk, struct msghdr *msg) {
+  struct dst_entry *dst;
+  bool vpn;
+
+  if (msg && msg->msg_name)
+    return false;
+
+  if (sk->sk_family == AF_INET6) {
+    if (ipv6_addr_loopback(&sk->sk_v6_daddr))
+      return false;
+  } else {
+    if (ipv4_is_loopback(inet_sk(sk)->inet_daddr))
+      return false;
+  }
+
+  dst = sk_dst_get(sk);
+  if (!dst)
+    return false;
+  vpn = dst->dev && is_active_vpn_ifindex(dst->dev->ifindex);
+  dst_release(dst);
+  return vpn;
+}
+
+static int udp_sendmsg_entry(struct kretprobe_instance *ri,
+                             struct pt_regs *regs) {
+  struct udp_sendmsg_data *data;
+  struct sock *sk;
+  struct msghdr *msg;
+  uid_t uid;
+
+  if (!is_hook_active(HOOK_UDP_SENDMSG,
+                      from_kuid(&init_user_ns, current_uid())))
+    return 1;
+
+  uid = from_kuid(&init_user_ns, current_uid());
+  if (!is_target_uid_val(uid))
+    return 1;
+
+  sk = (struct sock *)regs->regs[0];
+  msg = (struct msghdr *)regs->regs[1];
+
+  if (!sk || !msg)
+    return 1;
+
+  data = (void *)ri->data;
+  data->sk = sk;
+  data->orig_sndbuf = sk->sk_sndbuf;
+  data->spoofed = false;
+
+  if ((msg->msg_flags & MSG_DONTWAIT) &&
+      vpnhide_udp_dst_is_vpn_bound(sk, msg)) {
+    /* Keep the return handler installed until it restores the socket. */
+    if (udp_rate_limit_exceeded(uid) && try_module_get(THIS_MODULE)) {
+      sk->sk_sndbuf = 0;
+      data->spoofed = true;
+      udelay(50);
+    }
+  }
+
+  return 0;
+}
+
+static int udp_sendmsg_ret(struct kretprobe_instance *ri,
+                           struct pt_regs *regs) {
+  struct udp_sendmsg_data *data = (void *)ri->data;
+
+  if (data->spoofed && data->sk) {
+    data->sk->sk_sndbuf = data->orig_sndbuf;
+    module_put(THIS_MODULE);
+  }
+
+  return 0;
+}
+
+struct kretprobe udp_sendmsg_krp = {
+    .entry_handler = udp_sendmsg_entry,
+    .handler = udp_sendmsg_ret,
+    .data_size = sizeof(struct udp_sendmsg_data),
+    .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE,
+    .kp.symbol_name = "udp_sendmsg",
+};

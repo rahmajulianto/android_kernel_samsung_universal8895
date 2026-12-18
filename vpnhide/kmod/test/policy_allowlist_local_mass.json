@@ -1,0 +1,32 @@
+{
+  "globalConfig": {
+    "listMode": "ALLOWLIST"
+  },
+  "apps": [
+    {
+      "packageName": "com.example.keep",
+      "userId": 0,
+      "uid": 10001,
+      "kmod": true,
+      "lsposed": true,
+      "portHiding": true
+    }
+  ],
+  "portRules": [
+    {
+      "enabled": true,
+      "uid": 10001,
+      "startPort": 8080,
+      "endPort": 8080,
+      "protocol": "TCP"
+    }
+  ],
+  "massPortRules": [
+    {
+      "enabled": true,
+      "startPort": 20000,
+      "endPort": 65535,
+      "protocol": "BOTH"
+    }
+  ]
+}
